@@ -28,8 +28,9 @@ clean, properly footnoted Word document (`{name}_formatted.docx`).
 - An Anthropic API key
 - Optional, for PDF export: Microsoft Word **or**
   [LibreOffice](https://www.libreoffice.org/)
-- Required for **format mode**: [Pandoc](https://pandoc.org/) (install with
-  `winget install --id JohnMacFarlane.Pandoc`)
+- Only for format mode's offline `--local` fallback: [Pandoc](https://pandoc.org/)
+  (install with `winget install --id JohnMacFarlane.Pandoc`). The default
+  format mode runs in Anthropic's cloud and needs nothing extra installed.
 
 ---
 
@@ -132,6 +133,8 @@ Go straight to format mode (with or without a file argument):
 ```cmd
 translate-doc --format
 translate-doc --format "contract_translated.docx"
+translate-doc --format "contract_translated.docx" --model claude-sonnet-5-5 --budget 8
+translate-doc --format "contract_translated.docx" --local
 ```
 
 ---
@@ -171,13 +174,65 @@ Word (Save As → PDF).
 
 A raw translated book reads as walls of shredded text: cover/front matter at the
 top, a running header repeated on every page, source-page markers and difficulty
-flags inline, and one short paragraph per OCR line. Format mode cleans all of
-that and produces **`{name}_formatted.docx`**: a clean, legible, properly
-footnoted Word document.
+flags inline, and one short paragraph per OCR line. Format mode turns it into
+**`{name}_formatted.docx`**: a clean, legible, properly footnoted Word document.
 
 Run it from the menu (**[F]**), or with `translate-doc --format`. It opens a
-picker for the `_translated.docx` (or takes a path argument) and writes the
-formatted file into the same folder.
+picker for the `_translated.docx` (or takes a path argument).
+
+### How it works: a Claude agent formats the book
+
+Every run of the translation pipeline produces a slightly different layout, and
+fixed local rules can't see their own output. So by default Format mode is a
+thin client for a **Claude Managed Agents** session:
+
+1. It uploads your `.docx` (and a reference script) to Anthropic's Files API.
+2. A Claude agent works on the book in Anthropic's cloud sandbox, which already
+   has pandoc, LibreOffice, Poppler and python-docx. It inspects the file, writes
+   and runs its own cleaning code, builds the document with pandoc, renders pages
+   to check them, and fixes problems until the book is right. Its instructions
+   are the bundled playbook `translate_doc/assets/format_agent_system_prompt.md`.
+3. The terminal shows one short line per step (the agent's notes, or
+   `[tool: bash]` and similar). The full event transcript goes to
+   `{name}_format_log.txt` next to your file. A book can take many minutes; if the
+   connection drops, the tool reconnects without losing events (they are kept on
+   the server), and polls the session as a backstop.
+4. When the agent finishes, the tool downloads **`{name}_formatted.docx`** and
+   **`{name}_format_report.md`** (the agent's report, also printed at the end),
+   prints what the session cost, then **deletes the uploaded book and the
+   session** so your book doesn't stay stored on the server.
+
+Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--model` | `claude-opus-5-5` | The agent's model. `claude-sonnet-5-5` is cheaper. |
+| `--budget` | `15` | A hard spending cap for the run, in US dollars. |
+| `--keep-session` | off | Skip the clean-up, for debugging (the session and the uploaded book stay on the server). |
+| `--local` | off | Use the offline rule-based formatter instead (below). |
+
+**Cost and the budget.** The cap is enforced by Anthropic's platform at list
+prices, so a run can never spend much more than `--budget` (the request in flight
+when the cap is crossed still finishes). If the cap is reached before the agent
+finishes, the tool says *"Stopped at the $X budget before finishing; rerun with a
+higher --budget."* and does not download a half-finished book.
+
+**Requirements.** `ANTHROPIC_API_KEY` must be set (see above). Nothing else is
+installed on your machine. The agent and its cloud environment are created on the
+first run and reused afterwards; their IDs are cached in
+`%APPDATA%\translate-doc\managed_agent.json`, together with a hash of the
+playbook and the model, so a new agent is created automatically when either one
+changes.
+
+The playbook and the reference script are package data, loaded with
+`importlib.resources`, so they are found from any install. If either is missing
+the tool stops with an error rather than running without them.
+
+### Offline fallback: `--local`
+
+`translate-doc --format --local` runs the original rule-based formatter on your
+machine, with no API calls. It needs Pandoc, and because its rules are fixed it
+handles fewer layouts than the agent does.
 
 **It is a Pandoc round-trip.** python-docx cannot create or cleanly read real
 Word footnotes, so Format mode never rebuilds the document by hand:
@@ -246,7 +301,7 @@ The end-of-run summary reports: cover pages dropped, running headers removed,
 section headings promoted, paragraphs produced, footnotes preserved, and whether
 the Claude pass ran or the mechanical fallback was used.
 
-### Notes and honest limits
+Notes on the `--local` formatter:
 
 - **Running headers are found by recurrence.** The tool keys off the phrase that
   repeats at the top of each page. A book whose pages don't share a consistent
@@ -272,7 +327,12 @@ Constants you may want to adjust live near the top of the source modules:
   - `MODEL` — the Claude model string (`claude-sonnet-5`).
 - `translate_doc/parser.py`
   - `PARAGRAPHS_PER_PAGE` — the ratio used to estimate page count.
-- `translate_doc/formatter.py`
+- `translate_doc/cloud_formatter.py`
+  - `DEFAULT_MODEL` / `DEFAULT_BUDGET_USD` — the defaults behind `--model` and
+    `--budget`.
+  - `OUTPUT_WAIT_SECONDS` — how long to wait for the output files after the
+    agent finishes.
+- `translate_doc/formatter.py` (the `--local` fallback)
   - `WORDS_PER_CHUNK` — chunk size for the Claude paragraphing calls.
   - `_PARA_*` thresholds — tune where the mechanical fallback starts new
     paragraphs (discourse-marker and sentence-length limits).
@@ -296,6 +356,11 @@ translate-doc\
     ├── builder.py       # Reconstructing the output .docx files
     ├── pdf_export.py    # Word COM / LibreOffice PDF conversion
     ├── merger.py        # Merge mode
-    ├── formatter.py     # Format mode (clean + real footnotes via Pandoc)
-    └── logger.py        # CSV log generation
+    ├── cloud_formatter.py  # Format mode: Claude Managed Agents client
+    ├── formatter.py     # Format mode --local fallback (rules + Pandoc)
+    ├── logger.py        # CSV log generation
+    └── assets\
+        ├── format_agent_system_prompt.md  # the agent's playbook
+        ├── reference_formatter.py         # worked example mounted for the agent
+        └── styled.docx                    # pandoc reference doc for --local
 ```

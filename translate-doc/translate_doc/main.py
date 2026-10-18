@@ -12,9 +12,10 @@ from datetime import date
 from pathlib import Path
 from typing import Callable, Optional
 
+import anthropic
 import colorama
 
-from . import builder, formatter, logger, merger, pdf_export
+from . import builder, cloud_formatter, formatter, logger, merger, pdf_export
 from .parser import ParsedDocument, parse
 from .translator import Checkpoint, Translator, TranslationError
 
@@ -467,7 +468,70 @@ def run_merge_flow() -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_format_flow(input_path: Path, restart: bool) -> None:
+def run_format_flow(input_path: Path, args) -> None:
+    if getattr(args, "local", False):
+        _run_local_format_flow(input_path, restart=args.restart)
+    else:
+        _run_cloud_format_flow(input_path, args)
+
+
+def _run_cloud_format_flow(input_path: Path, args) -> None:
+    """Send the book to a Claude Managed Agents session and download the result."""
+    if input_path.suffix.lower() != ".docx":
+        print(f"Not a .docx file: {input_path}")
+        sys.exit(1)
+    if not input_path.exists():
+        print(f"File does not exist: {input_path}")
+        sys.exit(1)
+    if args.budget <= 0:
+        print("--budget must be a positive number of US dollars, e.g. --budget 15")
+        sys.exit(1)
+
+    _require_api_key()
+    input_path = input_path.resolve()
+    print(f"Selected file: {input_path}")
+    print(f"Model: {args.model} · budget: ${args.budget:,.2f}")
+
+    try:
+        result = cloud_formatter.format_with_agent(
+            input_path,
+            model=args.model,
+            budget_usd=args.budget,
+            keep_session=args.keep_session,
+            retry_on_permission_error=_retry_on_permission_error,
+        )
+    except cloud_formatter.CloudFormatError as exc:
+        print(f"\nERROR: {exc}")
+        sys.exit(1)
+    except anthropic.AuthenticationError:
+        print(
+            "\nERROR: the API rejected ANTHROPIC_API_KEY. Check the key, set it again "
+            'with setx ANTHROPIC_API_KEY "sk-ant-...", and open a new terminal.'
+        )
+        sys.exit(1)
+    except anthropic.APIError as exc:
+        print(f"\nERROR: the Claude API returned an error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        sys.exit(130)
+
+    print("\n" + "=" * 50)
+    print("Done.")
+    print(f"✓ {result.formatted_path.name} — formatted book")
+    if result.report_path:
+        print(f"✓ {result.report_path.name} — the agent's report")
+    print(f"  {result.log_path.name} — full event transcript")
+    print(f"  {result.cost}")
+    print("=" * 50)
+    print(f"Saved to: {result.formatted_path.parent}")
+    if result.report_path:
+        print("\n--- Report ---")
+        print(result.report_path.read_text(encoding="utf-8").rstrip())
+
+
+def _run_local_format_flow(input_path: Path, restart: bool) -> None:
+    """Offline fallback (--local): the original rule-based formatter."""
     if input_path.suffix.lower() != ".docx":
         print(f"Not a .docx file: {input_path}")
         sys.exit(1)
@@ -580,6 +644,30 @@ def main() -> None:
         action="store_true",
         help="Format a translated document into a clean, footnoted .docx.",
     )
+    parser_.add_argument(
+        "--model",
+        default=cloud_formatter.DEFAULT_MODEL,
+        help=(
+            f"Format mode: Claude model for the agent (default {cloud_formatter.DEFAULT_MODEL}; "
+            "claude-sonnet-5-5 is cheaper)."
+        ),
+    )
+    parser_.add_argument(
+        "--budget",
+        type=float,
+        default=cloud_formatter.DEFAULT_BUDGET_USD,
+        help="Format mode: hard spending cap for the session in US dollars (default 15).",
+    )
+    parser_.add_argument(
+        "--keep-session",
+        action="store_true",
+        help="Format mode: keep the session and uploaded book on the server (debugging).",
+    )
+    parser_.add_argument(
+        "--local",
+        action="store_true",
+        help="Format mode: use the offline rule-based formatter instead of the cloud agent.",
+    )
     args = parser_.parse_args()
 
     if args.merge:
@@ -613,13 +701,13 @@ def main() -> None:
 
 def _dispatch_format(args) -> None:
     if args.file:
-        run_format_flow(Path(args.file), restart=args.restart)
+        run_format_flow(Path(args.file), args)
         return
     selected = _pick_file(title="Select a translated .docx file")
     if selected is None:
         print("No file selected — exiting.")
         return
-    run_format_flow(selected, restart=args.restart)
+    run_format_flow(selected, args)
 
 
 if __name__ == "__main__":
