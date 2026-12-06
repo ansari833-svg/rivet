@@ -35,6 +35,21 @@ MAX_PARAGRAPHS_PER_CHUNK = 40
 # Generous output cap; Arabic->English rarely exceeds the source length by much.
 MAX_OUTPUT_TOKENS = 16000
 
+# Seconds to wait between Claude API calls, to stay under the account's rate
+# limit. The first call and resumed (checkpointed) chunks don't wait.
+API_WAIT_SECONDS = 65
+
+# A paragraph that is only a source-page marker. The pipeline's one marker
+# style is a literal "[[page N]]" on its own paragraph; these are copied through
+# verbatim (never sent to Claude) so the English output keeps exact markers for
+# Format mode to split on and strip.
+PAGE_MARKER_LINE_RE = re.compile(r"^\s*\[\[\s*page\s+\d+\s*\]\]\s*$", re.IGNORECASE)
+
+
+def is_page_marker(text: str) -> bool:
+    return bool(PAGE_MARKER_LINE_RE.match(text or ""))
+
+
 # Marker used to delimit blocks in both directions.
 _BLOCK_RE = re.compile(r"\[\[BLOCK\s+(\d+)\]\]", re.IGNORECASE)
 
@@ -127,10 +142,23 @@ class Translator:
         client: Optional[Anthropic] = None,
         model: str = MODEL,
         max_paragraphs_per_chunk: int = MAX_PARAGRAPHS_PER_CHUNK,
+        api_wait: float = API_WAIT_SECONDS,
+        say: Callable[[str], None] = print,
     ) -> None:
         self.client = client or Anthropic()
         self.model = model
         self.max_paragraphs_per_chunk = max_paragraphs_per_chunk
+        self.api_wait = api_wait
+        self.say = say
+        self._last_call_end: Optional[float] = None
+
+    def _wait_for_rate_limit(self) -> None:
+        if self.api_wait <= 0 or self._last_call_end is None:
+            return
+        remaining = self.api_wait - (time.monotonic() - self._last_call_end)
+        if remaining > 0:
+            self.say(f"  … waiting {remaining:.0f}s before the next API call (rate limit)")
+            time.sleep(remaining)
 
     def _call_once(self, user_message: str) -> str:
         response = self.client.messages.create(
@@ -177,15 +205,25 @@ class Translator:
                 result.translations.update(checkpoint.chunk_translations(chunk_index))
                 continue
 
-            # Skip blocks that are entirely empty of translatable content.
-            translatable = [bid for bid in chunk_ids if blocks[bid].text.strip()]
+            # Empty blocks need no translation; page markers are copied verbatim.
+            markers = [bid for bid in chunk_ids if is_page_marker(blocks[bid].text)]
             empty = [bid for bid in chunk_ids if not blocks[bid].text.strip()]
+            translatable = [
+                bid for bid in chunk_ids
+                if blocks[bid].text.strip() and bid not in markers
+            ]
 
             chunk_out: dict[int, str] = {bid: "" for bid in empty}
+            for bid in markers:
+                chunk_out[bid] = blocks[bid].text.strip()
 
             if translatable:
                 user_message = _build_user_message(translatable, blocks)
-                raw = self._call_with_retry(user_message)
+                self._wait_for_rate_limit()
+                try:
+                    raw = self._call_with_retry(user_message)
+                finally:
+                    self._last_call_end = time.monotonic()
                 parsed = _parse_response(raw)
                 for bid in translatable:
                     if bid in parsed:

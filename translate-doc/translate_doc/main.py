@@ -15,9 +15,10 @@ from typing import Callable, Optional
 import anthropic
 import colorama
 
-from . import builder, cloud_formatter, formatter, logger, merger, pdf_export
+from . import batch, builder, cloud_formatter, formatter, logger, merger, navigator, pdf_export
 from .parser import ParsedDocument, parse
-from .translator import Checkpoint, Translator, TranslationError
+from .translate_core import translate_document
+from .translator import Checkpoint, TranslationError
 
 APP_TITLE = "translate-doc"
 
@@ -88,8 +89,9 @@ def _print_main_menu() -> None:
         "│  [T] Translate a document               │\n"
         "│  [M] Merge existing documents           │\n"
         "│  [F] Format a translated document       │\n"
+        "│  [B] Batch: a folder, start to finish   │\n"
         "│                                         │\n"
-        "│  Enter T, M, or F:                      │\n"
+        "│  Enter T, M, F, or B:                   │\n"
         "└─────────────────────────────────────────┘"
     )
 
@@ -98,9 +100,9 @@ def _main_menu_choice() -> str:
     while True:
         _print_main_menu()
         choice = input("> ").strip().upper()
-        if choice in ("T", "M", "F"):
+        if choice in ("T", "M", "F", "B"):
             return choice
-        print("Please enter T, M, or F")
+        print("Please enter T, M, F, or B")
 
 
 # ---------------------------------------------------------------------------
@@ -242,32 +244,21 @@ def run_translate_flow(input_path: Path, restart: bool) -> None:
         print("No content found in the selected page range — exiting.")
         return
 
-    outputs = builder.output_paths(input_path, range_suffix)
-
     if not _preflight_confirm(
         input_path.name, start, end, page_count, input_path.parent
     ):
         print("Cancelled.")
         return
 
-    # Resume from checkpoint if present.
-    existing = None if restart else Checkpoint.load(input_path)
-    if existing is not None:
-        summary = existing.remaining_summary()
-        if summary:
-            print(f"Resuming previous translation ({summary})...")
-        checkpoint = existing
-    else:
-        checkpoint = Checkpoint.start(input_path)
-
-    translator = Translator(client=_build_client(api_key))
-
-    def _progress(current: int, total: int) -> None:
-        print(f"Translating... chunk {current} of {total}")
-
     try:
-        result = translator.translate(
-            sorted(selected_ids), parsed.blocks, checkpoint, progress=_progress
+        result = translate_document(
+            input_path,
+            client=_build_client(api_key),
+            retry_on_permission_error=_retry_on_permission_error,
+            start_page=start,
+            end_page=end,
+            range_suffix=range_suffix,
+            restart=False,  # --restart was already applied above
         )
     except TranslationError as exc:
         print(f"\nTranslation failed: {exc}")
@@ -278,53 +269,9 @@ def run_translate_flow(input_path: Path, restart: bool) -> None:
         )
         sys.exit(1)
 
-    for bid in result.missing_ids:
-        print(f"Warning: block {bid} missing from response — keeping original.")
-
-    translations = checkpoint.all_translations()
-
-    # Build outputs, retrying on the common "file open in Word" failure.
-    print("Building translated document...")
-    _retry_on_permission_error(
-        lambda: builder.build_translated_docx(
-            parsed, translations, selected_ids, outputs["translated"]
-        ),
-        outputs["translated"].name,
+    _print_summary(
+        input_path, result.outputs, selected_ids, result.flagged, result.pdf_ok, range_suffix
     )
-
-    print("Building bilingual parallel-text document...")
-    _retry_on_permission_error(
-        lambda: builder.build_bilingual_docx(
-            parsed,
-            translations,
-            selected_ids,
-            outputs["bilingual_docx"],
-            title=input_path.name,
-            translation_date=date.today().isoformat(),
-        ),
-        outputs["bilingual_docx"].name,
-    )
-
-    print("Writing translation log...")
-    flagged = 0
-
-    def _write_log() -> None:
-        nonlocal flagged
-        flagged = logger.write_log(
-            parsed, translations, selected_ids, outputs["log"]
-        )
-
-    _retry_on_permission_error(_write_log, outputs["log"].name)
-
-    print("Exporting PDF...")
-    pdf_ok = pdf_export.export_pdf(
-        outputs["bilingual_docx"], outputs["bilingual_pdf"]
-    )
-
-    # Checkpoint no longer needed once all outputs are written.
-    checkpoint.delete()
-
-    _print_summary(input_path, outputs, selected_ids, flagged, pdf_ok, range_suffix)
 
 
 def _build_client(api_key: str):
@@ -388,25 +335,16 @@ def run_merge_flow() -> None:
         print(f"No .docx or .txt files found in {folder}")
         return
 
-    print(f"\nFiles found in {folder}:")
-    for i, path in enumerate(files, start=1):
-        print(f"  [{i}] {path.name}")
-
-    # Initial selection.
-    while True:
-        raw = input(
-            "\nEnter file numbers in order, separated by commas (e.g. 1,2,3): "
-        )
-        indices = _parse_index_list(raw, len(files))
-        if indices is None:
-            print("Invalid selection — use numbers from the list above.")
-            continue
-        if len(indices) < 2:
-            print("Select at least 2 files to merge.")
-            continue
-        break
-
-    selected = [files[i - 1] for i in indices]
+    print()
+    picked = navigator.multiselect(
+        [f"[{i}] {path.name}" for i, path in enumerate(files, start=1)],
+        f"Files found in {folder} — pick the files to merge:",
+        min_selected=2,
+    )
+    if picked is None:
+        print("Cancelled.")
+        return
+    selected = [files[i] for i in picked]
 
     # Confirm / correct order.
     while True:
@@ -490,12 +428,13 @@ def _run_cloud_format_flow(input_path: Path, args) -> None:
     _require_api_key()
     input_path = input_path.resolve()
     print(f"Selected file: {input_path}")
-    print(f"Model: {args.model} · budget: ${args.budget:,.2f}")
+    model = args.model or cloud_formatter.DEFAULT_MODEL
+    print(f"Model: {model} · budget: ${args.budget:,.2f}")
 
     try:
         result = cloud_formatter.format_with_agent(
             input_path,
-            model=args.model,
+            model=model,
             budget_usd=args.budget,
             keep_session=args.keep_session,
             retry_on_permission_error=_retry_on_permission_error,
@@ -616,6 +555,29 @@ def _print_format_summary(input_path: Path, result: "formatter.FormatResult") ->
 
 
 # ---------------------------------------------------------------------------
+# Batch flow
+# ---------------------------------------------------------------------------
+
+
+def run_batch_flow(folder: Optional[Path], args) -> None:
+    try:
+        code = batch.run_batch(
+            folder,
+            args,
+            require_api_key=_require_api_key,
+            build_client=_build_client,
+            retry_on_permission_error=_retry_on_permission_error,
+        )
+    except batch.BatchError as exc:
+        print(f"ERROR: {exc}")
+        code = 1
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        code = 130
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
@@ -627,7 +589,16 @@ def main() -> None:
         prog="translate-doc",
         description="Translate Arabic .docx files into English via Claude.",
     )
-    parser_.add_argument("file", nargs="?", help="Path to an Arabic .docx file.")
+    parser_.add_argument(
+        "file",
+        nargs="?",
+        help='Path to an Arabic .docx file, or "batch" for Batch mode.',
+    )
+    parser_.add_argument(
+        "folder",
+        nargs="?",
+        help="With batch: the folder of books to process (a picker opens if omitted).",
+    )
     parser_.add_argument(
         "--restart",
         action="store_true",
@@ -646,7 +617,7 @@ def main() -> None:
     )
     parser_.add_argument(
         "--model",
-        default=cloud_formatter.DEFAULT_MODEL,
+        default=None,
         help=(
             f"Format mode: Claude model for the agent (default {cloud_formatter.DEFAULT_MODEL}; "
             "claude-sonnet-5-5 is cheaper)."
@@ -668,7 +639,29 @@ def main() -> None:
         action="store_true",
         help="Format mode: use the offline rule-based formatter instead of the cloud agent.",
     )
+    batch_opts = parser_.add_argument_group("Batch mode (translate-doc batch <folder>)")
+    batch_opts.add_argument("--review", action="store_true",
+        help="Run stages 1-3 (screenshots, OCR, Arabic .docx) for every job, then stop for corrections.")
+    batch_opts.add_argument("--from", dest="from_stage", metavar="STAGE",
+        help="Start at this stage: screenshots, ocr, docx, translate, format (or 1-5).")
+    batch_opts.add_argument("--to", dest="to_stage", metavar="STAGE",
+        help="Stop after this stage (same names as --from).")
+    batch_opts.add_argument("--no-format", action="store_true", help="Skip stage 5 (Format).")
+    batch_opts.add_argument("--format-budget", type=float, metavar="USD",
+        help="Format budget per book for this run (default: the batch config's).")
+    batch_opts.add_argument("--dry-run", action="store_true",
+        help="List each job, where it starts and what would run, then exit.")
+    batch_opts.add_argument("--output", type=Path, metavar="FOLDER",
+        help="Output folder (default: <folder>\\batch_output).")
+    batch_opts.add_argument("--all", action="store_true", help="Process every job without the selection list.")
+    batch_opts.add_argument("--yes", action="store_true", help="Skip the Y/N confirmation.")
+    batch_opts.add_argument("--config", type=Path, metavar="FILE",
+        help="Batch config file (default: %%APPDATA%%\\translate-doc\\batch_config.toml).")
     args = parser_.parse_args()
+
+    if args.file and args.file.lower() == "batch":
+        run_batch_flow(Path(args.folder) if args.folder else None, args)
+        return
 
     if args.merge:
         run_merge_flow()
@@ -689,6 +682,9 @@ def main() -> None:
         return
     if choice == "F":
         _dispatch_format(args)
+        return
+    if choice == "B":
+        run_batch_flow(None, args)
         return
 
     # Translate flow with the native file picker.

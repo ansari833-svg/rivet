@@ -42,13 +42,21 @@ WORDS_PER_CHUNK = 2500
 # Footnote reference (no leading caret) and definition line.
 FOOTNOTE_REF_RE = re.compile(r"\[\^\d+\]")
 FOOTNOTE_DEF_RE = re.compile(r"^\[\^\d+\]:")
-# Source-page marker: superscript [N], brackets possibly escaped by pandoc.
-PAGE_MARKER_RE = re.compile(r"\^\\?\[\d+\\?\]\^")
+# Source-page marker. Two forms: the pipeline's standard literal "[[page N]]"
+# (pandoc escapes it as \[\[page N\]\] on export) and an older superscript
+# [N] (exported as ^\[N\]^). Both are page boundaries and are stripped.
+PAGE_MARKER_RE = re.compile(
+    r"\^\\?\[\d+\\?\]\^"
+    r"|\\?\[\\?\[\s*page\s+\d+\s*\\?\]\\?\]",
+    re.IGNORECASE,
+)
 # The asterisk flag we emit (escaped star inside a pandoc superscript).
 ASTERISK_MD = "^\\*^"
 
 # Junk / OCR noise.
-SEE_LOG_RE = re.compile(r"\\?\[\s*(?:†|\\u2020)?\s*see\s*log\s*\\?\]", re.IGNORECASE)
+# The flag, plus any bold/italic markers around it (the translated .docx marks
+# it bold, which pandoc exports as **[\[†see log\]]{.mark}**).
+SEE_LOG_RE = re.compile(r"\*{0,3}\\?\[\s*(?:†|\\u2020)?\s*see\s*log\s*\\?\]\*{0,3}", re.IGNORECASE)
 LEAKED_TAG_RE = re.compile(r"</?(?:sup|sub|u)>", re.IGNORECASE)
 GLUED_PUNCT_RE = re.compile(r"([.!?؟])([\"“A-Z])")
 
@@ -383,6 +391,9 @@ def _clean_segment_text(text: str) -> str:
     text = PAGE_MARKER_RE.sub(" ", text)
     text = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
     text = text.replace("***", " ").replace("XXX", " ")
+    # Unwrap pandoc spans such as the highlighted flag "[ \[†see log\] ]{.mark}"
+    # so only their content is left (it becomes a superscript asterisk below).
+    text = re.sub(r"\[((?:\\.|[^\[\]\\])*)\]\{\.[^}]*\}", r"\1", text)
     text = re.sub(r"\[\]\{[^}]*\}", "", text)  # empty spans
     text = re.sub(r"\{\.[^}]*\}", "", text)     # {.mark} / {.underline}
     text = LEAKED_TAG_RE.sub("", text)
@@ -899,12 +910,16 @@ def format_document(
     client=None,
     restart: bool = False,
     progress=None,
+    output_path: Optional[Path] = None,
 ) -> FormatResult:
     """Full Format-mode pipeline (pandoc round-trip). Pandoc availability is
-    assumed to have been checked by the caller."""
+    assumed to have been checked by the caller. The output goes next to the
+    input unless ``output_path`` is given (Batch mode)."""
     _require_pandoc()
     input_path = input_path.resolve()
-    output_path = input_path.parent / f"{input_path.stem}_formatted.docx"
+    if output_path is None:
+        output_path = input_path.parent / f"{input_path.stem}_formatted.docx"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     if restart:
         FormatCheckpoint.path_for(input_path).unlink(missing_ok=True)
 

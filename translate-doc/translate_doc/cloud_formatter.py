@@ -521,12 +521,21 @@ def format_with_agent(
     retry_on_permission_error: Callable[[Callable[[], None], str], None],
     client: Optional[anthropic.Anthropic] = None,
     say: Callable[[str], None] = print,
+    output_dir: Optional[Path] = None,
+    stem: Optional[str] = None,
 ) -> CloudFormatResult:
+    """Format ``input_path`` with the cloud agent.
+
+    Outputs go next to the input, named after it, unless Batch mode passes
+    ``output_dir`` and ``stem``.
+    """
     input_path = input_path.resolve()
-    stem = input_path.stem
-    formatted_path = input_path.parent / f"{stem}_formatted.docx"
-    report_path = input_path.parent / f"{stem}_format_report.md"
-    log_path = input_path.parent / f"{stem}_format_log.txt"
+    stem = stem or input_path.stem
+    out_dir = output_dir or input_path.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    formatted_path = out_dir / f"{stem}_formatted.docx"
+    report_path = out_dir / f"{stem}_format_report.md"
+    log_path = out_dir / f"{stem}_format_log.txt"
 
     cents = round(budget_usd * 100)
     if cents < 1:

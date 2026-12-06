@@ -7,7 +7,7 @@ name = "translate-doc"
 version = "1.0.0"
 description = "Translate Arabic .docx files into English using the Anthropic Claude API (Windows)."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"  # tomllib (Batch config); developed on Python 3.12
 dependencies = [
     "anthropic>=1.15,<2",  # Managed Agents (client.beta.agents / sessions)
     "httpx2>=2.0,<3",       # the SDK's HTTP client; Format mode catches its errors

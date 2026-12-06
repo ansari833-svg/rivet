@@ -26,7 +26,12 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
 from .parser import Block, Element, ParsedDocument
-from .translator import DIFFICULT_RE, extract_difficult_flags, strip_difficult_tags
+from .translator import (
+    DIFFICULT_RE,
+    extract_difficult_flags,
+    is_page_marker,
+    strip_difficult_tags,
+)
 
 # Arabic fonts that ship with Windows (primary + fallbacks).
 ARABIC_FONT = "Traditional Arabic"
@@ -435,6 +440,14 @@ def build_bilingual_docx(
             block = parsed.blocks[bid]
             if not block.text.strip():
                 continue
+            if is_page_marker(block.text):
+                # Source-page marker: show it once, small and grey.
+                marker = document.add_paragraph()
+                marker.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                run = marker.add_run(block.text.strip())
+                run.font.size = Pt(8)
+                run.font.color.rgb = RGBColor(0x88, 0x88, 0x88)
+                continue
             missing = _is_missing(bid, translations, block)
             english = translations.get(bid, block.text)
 
@@ -483,10 +496,19 @@ def _add_translators_notes_section(
         document.add_paragraph("No sections were flagged for review.")
 
 
-def output_paths(input_path: Path, range_suffix: str) -> dict[str, Path]:
-    """Compute the standard output file paths for a given input + range."""
-    stem = input_path.stem
-    parent = input_path.parent
+def output_paths(
+    input_path: Path,
+    range_suffix: str,
+    output_dir: Optional[Path] = None,
+    stem: Optional[str] = None,
+) -> dict[str, Path]:
+    """Compute the standard output file paths for a given input + range.
+
+    By default the outputs sit next to the input and are named after it;
+    Batch mode passes its own folder and job name.
+    """
+    stem = stem or input_path.stem
+    parent = output_dir or input_path.parent
     return {
         "translated": parent / f"{stem}{range_suffix}_translated.docx",
         "bilingual_docx": parent / f"{stem}{range_suffix}_bilingual.docx",

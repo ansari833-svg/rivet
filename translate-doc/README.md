@@ -97,8 +97,9 @@ You'll see a menu:
 │  [T] Translate a document               │
 │  [M] Merge existing documents           │
 │  [F] Format a translated document       │
+│  [B] Batch: a folder, start to finish   │
 │                                         │
-│  Enter T, M, or F:                      │
+│  Enter T, M, F, or B:                   │
 └─────────────────────────────────────────┘
 ```
 
@@ -107,6 +108,16 @@ You'll see a menu:
 - **[M]** scans a folder and merges the files you choose.
 - **[F]** cleans up and reformats a `_translated.docx` (see
   [Format mode](#format-mode) below).
+- **[B]** runs a whole folder of books through every step, unattended (see
+  [Batch mode](#batch-mode) below).
+
+Lists you pick from (Merge and Batch) use the arrow keys: **↑/↓** move,
+**Space** ticks a file, the **Select all** row (or **A**) ticks or clears
+everything, **Enter** confirms, **Esc** cancels.
+
+Translation waits **65 seconds** between Claude API calls to stay under the
+account's rate limit (`API_WAIT_SECONDS` in `translator.py`; Batch reads it from
+its config).
 
 ### Shortcuts
 
@@ -317,6 +328,138 @@ Notes on the `--local` formatter:
 
 ---
 
+## Batch mode
+
+Point it at a folder and every book in it goes through the whole pipeline with
+no manual steps:
+
+**PDF → page images → Arabic OCR → Arabic .docx → translation → formatted book**
+
+```cmd
+translate-doc batch "C:\Books\to do"
+```
+
+Or choose **[B]** from the menu (a folder picker opens). Then tick the books to
+run in the arrow-key list (or pass `--all`), check the pre-flight summary, and
+answer **Y**.
+
+### What it accepts
+
+Each file or subfolder is one job, named after it, and starts where its type
+allows:
+
+| Input | Starts at |
+|---|---|
+| `.pdf` (scanned) | 1 — screenshots (`pdf-screenshots`) |
+| Subfolder of page images (`.jpg`/`.png`) | 2 — OCR (`arabic-ocr`) |
+| `.txt` (OCR output with `[[page N]]` lines) | 3 — build the Arabic .docx |
+| `.docx` (Arabic, already transcribed) | 4 — translate |
+
+Stage 3 replaces the manual paste-into-Word step: each OCR line becomes a
+right-to-left paragraph in Traditional Arabic, each page's footnotes follow its
+body, and every page starts with one marker paragraph, `[[page N]]`. That is the
+only page-marker style the pipeline uses: translation copies the markers through
+untouched (they are never sent to Claude), and Format mode splits on them and
+strips them.
+
+### Where the output goes
+
+```
+<folder>\batch_output\          (or --output FOLDER)
+    <book name>\
+        01_pages\              page images
+        02_ocr\                _full_body.txt, _full_notes.txt, _review.csv (OCR flags)
+        03_arabic.docx
+        04_translation\        <book>_translated.docx, _bilingual.docx/.pdf, _translation_log.csv
+        05_formatted\          <book>_formatted.docx and .pdf (+ the agent's report)
+        batch_state.json       which stages are finished
+        batch_log.txt          everything printed for this book
+    batch_summary.csv          one row per book (opens in Excel)
+```
+
+`batch_summary.csv` lists, per book: the status of each stage, pages, OCR flags,
+translation difficulty flags, estimated cost, elapsed time and any error. A short
+table is also printed when the batch finishes.
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `--review` | Run stages 1–3 for **all** books, then stop and list each book's OCR-flagged pages (see below). |
+| `--from STAGE` / `--to STAGE` | Run only part of the pipeline. Stages: `screenshots`, `ocr`, `docx`, `translate`, `format` (or 1–5), e.g. `--to ocr`, `--from translate`. |
+| `--no-format` | Skip stage 5. |
+| `--format-budget USD` | Format budget per book for this run (default: the config's, $15). |
+| `--local` | Format with the offline formatter instead of the cloud agent. |
+| `--model MODEL` | Model for the Format agent. |
+| `--restart` | Redo the selected stages from scratch, ignoring saved progress. |
+| `--dry-run` | List each book, where it starts and which stages would run, then exit. |
+| `--all` / `--yes` | Skip the selection list / the Y/N question (fully unattended). |
+| `--output FOLDER` / `--config FILE` | Output folder / a different config file. |
+
+### Reviewing the OCR (`--review`)
+
+```cmd
+translate-doc batch "C:\Books\to do" --review
+```
+
+This runs screenshots, OCR and the Arabic .docx for every book, then stops and
+prints how many pages of each book the OCR verification flagged. Open each
+book's `02_ocr\_review.csv` to see the flags, correct `03_arabic.docx` in Word,
+save, and rerun **without** `--review`: the finished stages are skipped and the
+batch continues at translation, using your corrected files.
+
+### Resume and failures
+
+Every book keeps `batch_state.json`; rerunning the same command skips finished
+stages. Translation also keeps its chunk-level checkpoint, so **Ctrl+C is always
+safe**: rerun and it picks up mid-book. If one book fails, its error is logged
+(in `batch_summary.csv` and its `batch_log.txt`) and the batch moves on to the
+next book. Books run one at a time.
+
+### The batch config
+
+The first run creates `%APPDATA%\translate-doc\batch_config.toml`:
+
+```toml
+[commands]
+pdf_screenshots = ["pdf-screenshots"]
+arabic_ocr = ["arabic-ocr"]
+
+[ocr]
+verify = true               # Claude verification pass
+separate_footnotes = true
+seconds_per_page = 45       # for time estimates
+
+[api]
+wait_seconds = 65           # pause between Claude API calls
+
+[format]
+mode = "cloud"              # or "local"
+budget_usd = 15
+model = "claude-opus-5-5"
+```
+
+**If Windows Smart App Control blocks the tools' `.exe` shims**, run them
+through uv from their project folders instead. Use single-quoted paths so the
+backslashes are kept:
+
+```toml
+[commands]
+pdf_screenshots = ["uv", "run", "--directory", 'C:\Tools\pdf-screenshots', "pdf-screenshots"]
+arabic_ocr      = ["uv", "run", "--directory", 'C:\Tools\arabic-ocr', "arabic-ocr"]
+```
+
+Batch needs versions of `pdf-screenshots` and `arabic-ocr` that accept a file or
+folder argument (non-interactive mode). Update them from their branches if yours
+still open a picker.
+
+The pre-flight summary estimates time and cost per book: about $0.01 per page
+for the OCR verification pass, about $0.01 per page for translation, plus the
+Format budget, which is a cap rather than a forecast. Time is dominated by
+Surya's speed on your CPU and the 65-second waits between API calls.
+
+---
+
 ## Tuning
 
 Constants you may want to adjust live near the top of the source modules:
@@ -356,6 +499,10 @@ translate-doc\
     ├── builder.py       # Reconstructing the output .docx files
     ├── pdf_export.py    # Word COM / LibreOffice PDF conversion
     ├── merger.py        # Merge mode
+    ├── batch.py         # Batch mode: jobs, stages, state, summary
+    ├── arabic_docx.py   # Batch stage 3: OCR text -> RTL Arabic .docx
+    ├── translate_core.py  # Translate without prompts (Translate + Batch)
+    ├── navigator.py     # Arrow-key multiselect
     ├── cloud_formatter.py  # Format mode: Claude Managed Agents client
     ├── formatter.py     # Format mode --local fallback (rules + Pandoc)
     ├── logger.py        # CSV log generation
