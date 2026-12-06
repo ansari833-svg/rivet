@@ -113,7 +113,8 @@ def _parse_args(argv=None):
             "Convert each page of a PDF into a consistently sized JPEG image. "
             "Run with no arguments for the interactive prompt-based UI: a native "
             "file picker opens, then you're asked for the output folder, width, "
-            "height, and JPEG quality before converting."
+            "height, and JPEG quality before converting. Pass a PDF path to run "
+            "without any prompts (for scripts such as translate-doc's Batch mode)."
         ),
     )
     parser.add_argument(
@@ -121,13 +122,88 @@ def _parse_args(argv=None):
         action="version",
         version=f"%(prog)s {__version__}",
     )
+    parser.add_argument(
+        "pdf",
+        nargs="?",
+        type=Path,
+        help="PDF to convert. Giving it runs without prompts.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        help="Output folder (default: a folder named after the PDF, next to it).",
+    )
+    parser.add_argument("--width", type=int, default=DEFAULT_WIDTH, help=f"Width in pixels (default {DEFAULT_WIDTH}).")
+    parser.add_argument("--height", type=int, default=DEFAULT_HEIGHT, help=f"Height in pixels (default {DEFAULT_HEIGHT}).")
+    parser.add_argument("--quality", type=int, default=DEFAULT_QUALITY, help=f"JPEG quality 1-95 (default {DEFAULT_QUALITY}).")
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Overwrite existing page images without asking.",
+    )
+    parser.add_argument(
+        "--page-count",
+        action="store_true",
+        help="Print the PDF's page count and exit.",
+    )
     return parser.parse_args(argv)
+
+
+def _run_unattended(args) -> int:
+    """Non-interactive conversion: no picker, no prompts. Returns an exit code."""
+    pdf_path = args.pdf
+    if not pdf_path.exists():
+        print(f"File does not exist: {pdf_path}", file=sys.stderr)
+        return 1
+    if pdf_path.suffix.lower() != ".pdf":
+        print(f"Not a PDF file: {pdf_path}", file=sys.stderr)
+        return 1
+    try:
+        n_pages = get_page_count(pdf_path)
+    except Exception as exc:  # noqa: BLE001 - surface a friendly message
+        print(f"Could not read the PDF: {exc}", file=sys.stderr)
+        return 1
+    if args.page_count:
+        print(n_pages)
+        return 0
+    if args.width < 1 or args.height < 1 or not 1 <= args.quality <= 95:
+        print("Width and height must be >= 1 and quality 1-95.", file=sys.stderr)
+        return 2
+
+    output_dir = args.output or (pdf_path.parent / pdf_path.stem)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    existing = list(output_dir.glob("page_*.jpg"))
+    if existing and not args.yes:
+        print(
+            f"{output_dir} already contains {len(existing)} page images; "
+            "pass --yes to overwrite them.",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(f"Converting {n_pages} pages of {pdf_path.name} → {output_dir}")
+
+    def _progress(page_number, total, filename):
+        print(f"  ✓ Saved page {page_number}/{total} → {filename}", flush=True)
+
+    render_pdf_to_jpegs(
+        pdf_path=pdf_path,
+        output_dir=output_dir,
+        width=args.width,
+        height=args.height,
+        quality=args.quality,
+        progress_callback=_progress,
+    )
+    print(f"✓ Done — {n_pages} images saved to {output_dir}")
+    return 0
 
 
 def main():
     # Parse args first so `--help`/`--version` respond without opening the
     # picker. With no arguments this simply proceeds to the interactive UI.
-    _parse_args()
+    args = _parse_args()
 
     # Windows terminals default to a legacy code page that mangles box-drawing
     # characters and the check mark. Do this before printing anything.
@@ -135,6 +211,9 @@ def main():
     sys.stderr.reconfigure(encoding="utf-8")
     # Enable ANSI/VT processing in both Windows Terminal and legacy cmd.exe.
     colorama.just_fix_windows_console()
+
+    if args.pdf is not None:
+        sys.exit(_run_unattended(args))
 
     _print_header()
 
