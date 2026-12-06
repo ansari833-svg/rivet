@@ -144,19 +144,50 @@ def main() -> int:
         action="store_true",
         help="Treat the whole page as body text (no footnote separation).",
     )
+    parser.add_argument(
+        "folder",
+        nargs="?",
+        type=Path,
+        help=(
+            "Folder of page images. Giving it runs without any prompts "
+            "(all pages unless --pages; footnotes separated unless "
+            "--no-footnotes; Claude verification unless --offline)."
+        ),
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help=f"Output folder (default: <folder>/{OUTPUT_DIR_NAME}).",
+    )
+    parser.add_argument(
+        "--pages",
+        default="",
+        help='Pages to process when a folder is given, e.g. "5" or "3-12" (default: all).',
+    )
+    parser.add_argument(
+        "--api-wait",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Seconds to wait between Claude verification calls (rate limits).",
+    )
     args = parser.parse_args()
+    unattended = args.folder is not None
 
     _header()
 
-    folder = _pick_folder()
+    folder = args.folder if unattended else _pick_folder()
     if folder is None:
         print("No folder selected — exiting.")
         return 0
+    if not folder.is_dir():
+        print(f"Not a folder: {folder}")
+        return 1
 
     images = _scan_images(folder)
     if not images:
         print(f"No .jpg/.jpeg/.png images found in {folder} — exiting.")
-        return 0
+        return 1 if unattended else 0
 
     total = len(images)
     print(f"\nFolder: {folder}")
@@ -164,31 +195,39 @@ def main() -> int:
         f"Found: {total} images ({images[0].name} … {images[-1].name})\n"
     )
 
-    # --- Prompts ---------------------------------------------------------- #
-    while True:
-        selection = _parse_page_selection(
-            _prompt("Pages to process (press Enter for all, or e.g. 1-20): "), total
-        )
-        if selection is not None:
-            break
-        print(f"  Invalid selection. Enter a page 1-{total}, a range, or Enter for all.")
-
-    if args.no_footnotes:
-        separate_footnotes = False
+    # --- Prompts (skipped when a folder was given) ----------------------- #
+    if unattended:
+        selection = _parse_page_selection(args.pages, total)
+        if selection is None:
+            print(f"Invalid --pages {args.pages!r}: use a page 1-{total} or a range.")
+            return 2
+        separate_footnotes = not args.no_footnotes
+        verify = not args.offline
     else:
-        separate_footnotes = _prompt_yes_no(
-            "Separate footnote apparatus from body text? (Y/n): ", default_yes=True
-        )
+        while True:
+            selection = _parse_page_selection(
+                _prompt("Pages to process (press Enter for all, or e.g. 1-20): "), total
+            )
+            if selection is not None:
+                break
+            print(f"  Invalid selection. Enter a page 1-{total}, a range, or Enter for all.")
 
-    if args.offline:
-        verify = False
-    else:
-        verify = _prompt_yes_no(
-            "Run Claude verification pass? (Y/n): ", default_yes=True
-        )
+        if args.no_footnotes:
+            separate_footnotes = False
+        else:
+            separate_footnotes = _prompt_yes_no(
+                "Separate footnote apparatus from body text? (Y/n): ", default_yes=True
+            )
 
-    output_dir = folder / OUTPUT_DIR_NAME
-    output_dir.mkdir(exist_ok=True)
+        if args.offline:
+            verify = False
+        else:
+            verify = _prompt_yes_no(
+                "Run Claude verification pass? (Y/n): ", default_yes=True
+            )
+
+    output_dir = args.output or (folder / OUTPUT_DIR_NAME)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     # --- Resume / checkpoint --------------------------------------------- #
     cp = None
@@ -232,10 +271,11 @@ def main() -> int:
             ],
         )
     )
-    confirm = _prompt("\nStart? (press Enter to confirm, Q to quit): ").lower()
-    if confirm == "q":
-        print("Quit — nothing processed.")
-        return 0
+    if not unattended:
+        confirm = _prompt("\nStart? (press Enter to confirm, Q to quit): ").lower()
+        if confirm == "q":
+            print("Quit — nothing processed.")
+            return 0
 
     # --- Run -------------------------------------------------------------- #
     page_paths = {i + 1: images[i] for i in range(total)}
@@ -247,6 +287,7 @@ def main() -> int:
         verify=verify,
         cp=cp,
         output_dir=output_dir,
+        api_wait=args.api_wait,
     )
     return 0
 
@@ -260,6 +301,7 @@ def _run(
     verify: bool,
     cp,
     output_dir: Path,
+    api_wait: float = 0.0,
 ) -> None:
     from PIL import Image
 
@@ -286,6 +328,7 @@ def _run(
     writer = OutputWriter(output_dir, total, separate_footnotes)
     num_selected = len(selection)
     processed = 0
+    last_call_end: float | None = None  # for --api-wait between Claude calls
 
     for batch_start in range(0, num_selected, BATCH_SIZE):
         batch = selection[batch_start : batch_start + BATCH_SIZE]
@@ -325,8 +368,14 @@ def _run(
 
             flags = 0
             if verify and not cp.verify_done(pn):
+                if api_wait > 0 and last_call_end is not None:
+                    remaining = api_wait - (time.time() - last_call_end)
+                    if remaining > 0:
+                        print(f"  … waiting {remaining:.0f}s before the next Claude call", flush=True)
+                        time.sleep(remaining)
                 v0 = time.time()
                 result = verifier.verify_page(page_paths[pn], tr.body)
+                last_call_end = time.time()
                 discreps = [
                     {
                         "category": d.category,

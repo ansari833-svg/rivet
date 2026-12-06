@@ -36,3 +36,15 @@ account**. You can skip the key entirely and run Surya only with `--offline`.
 Surya downloads its OCR model weights once (needs network); every run after
 that is offline for transcription. Flags: `--offline` (skip the Claude pass),
 `--restart` (ignore a saved checkpoint), `--no-footnotes` (whole page as body).
+
+## Run without prompts
+
+Give the folder of page images to skip the picker and every prompt (used by
+translate-doc's Batch mode):
+
+    arabic-ocr "C:\Books\my book\01_pages" --output "C:\Books\my book\02_ocr"
+
+All pages are processed unless `--pages 3-12`; footnotes are separated unless
+`--no-footnotes`; Claude verification runs unless `--offline`. `--api-wait 65`
+pauses 65 seconds between Claude verification calls. `--restart` still ignores
+a saved checkpoint. Exit code 0 means success.
