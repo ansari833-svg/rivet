@@ -134,7 +134,8 @@ def load_config(path: Optional[Path], say: Callable[[str], None]) -> BatchConfig
         path.write_text(DEFAULT_CONFIG, encoding="utf-8")
         say(f"Created the batch config with default settings: {path}")
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        # utf-8-sig: Notepad and PowerShell may save the file with a BOM.
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
     except tomllib.TOMLDecodeError as exc:
         raise BatchError(f"Cannot read {path}: {exc}") from exc
 
