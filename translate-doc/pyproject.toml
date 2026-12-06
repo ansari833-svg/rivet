@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "translate-doc"
+version = "1.0.0"
+description = "Translate Arabic .docx files into English using the Anthropic Claude API (Windows)."
+readme = "README.md"
+requires-python = ">=3.11"  # tomllib (Batch config); developed on Python 3.12
+dependencies = [
+    "anthropic>=1.15,<2",  # Managed Agents (client.beta.agents / sessions)
+    "httpx2>=2.0,<3",       # the SDK's HTTP client; Format mode catches its errors
+    "python-docx>=1.1",
+    "colorama>=0.4.6",
+    "natsort>=8.4",
+    "docx2pdf>=0.1.8",
+]
+
+[project.scripts]
+translate-doc = "translate_doc.main:main"
+
+[tool.setuptools]
+# translate_doc.assets is a data-only folder; it's listed so setuptools ships it
+# (it holds a .py asset, which setuptools otherwise flags as an unlisted package).
+packages = ["translate_doc", "translate_doc.assets"]
+
+# Ship Format mode's assets inside the package so they load with
+# importlib.resources from any install (uv tool install, pip, editable):
+# the agent system prompt, the reference script mounted in the sandbox, and the
+# pandoc reference doc used by the --local fallback.
+[tool.setuptools.package-data]
+"translate_doc.assets" = ["*.docx", "*.md", "*.py"]
